@@ -263,10 +263,11 @@ no keyboard. Enabled only when a shared secret is supplied:
 --click-display-size 1280x720 --click-display-origin 1920,27
 ```
 
-Clicks are posted as CoreGraphics `CGEvent`s, so there is nothing to install and
-they work on macOS only. They need **Accessibility** permission for the terminal
-(capture needs **Screen Recording**, which is a separate permission). Without a
-secret `/click` returns 403 and the page renders view-only.
+Clicks are posted via CoreGraphics `CGEvent`s on macOS and XTest on Linux/X11,
+so there is nothing extra to install (viewing only on Windows). On macOS they
+need **Accessibility** permission for the terminal (capture needs **Screen
+Recording**, which is a separate permission). Without a secret `/click` returns
+403 and the page renders view-only.
 
 **Who can control the Mac.** The viewer page carries the secret, so whoever is
 served the controlling page can click, and with `--keys`/`--text` press keys and

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import functools
 import hashlib
 import hmac
@@ -93,7 +94,7 @@ VIEWER_HTML = b"""<!doctype html>
 <div id="kbd" class="ui">kbd</div>
 <form id="kbbar" class="ui" action="#"><input id="kbin" class="ui" type="text"
  autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
- placeholder="Type for the Mac"><button id="kbgo" class="ui" type="submit">Send</button><button
+ placeholder="Type for the host"><button id="kbgo" class="ui" type="submit">Send</button><button
  id="kbno" class="ui" type="button">Close</button></form>
 <div id="pad" class="ui">
  <div id="stick" class="ui"><div id="knob" class="ui"></div></div>
@@ -221,9 +222,11 @@ VIEWER_HTML = b"""<!doctype html>
     window.__decoding = true;
     var tile = null, head;
     if (TILES) {
+      if (!data || data.byteLength < 3) { decodeNext(); return; }
       head = new Uint8Array(data, 0, 3);  // magic, tile index, tiles left in the batch
+      if (head[0] !== 0x54) { decodeNext(); return; }
       tile = {idx: head[1], more: head[2]};
-      data = data.slice(3);
+      data = new Uint8Array(data, 3);
     }
     var blob = new Blob([data], { type: 'image/jpeg' });
     var u = window.URL.createObjectURL(blob);
@@ -293,7 +296,7 @@ VIEWER_HTML = b"""<!doctype html>
 
   // ---- fullscreen toggle (its own button: body taps are clicks on the Mac) ----
   function fullscreen(ev) {
-    ev.stopPropagation();
+    ev.stopPropagation(); if (ev.preventDefault) { ev.preventDefault(); }
     var el = document.documentElement;
     if (el.requestFullscreen) { el.requestFullscreen(); }
     else if (el.webkitRequestFullscreen) { el.webkitRequestFullscreen(); }
@@ -349,7 +352,7 @@ VIEWER_HTML = b"""<!doctype html>
   }
 
   if (CLICK_ON) {
-    var lastTap = 0;
+    var lastTouch = -500;
     var onTap = function (ev) {
       var target = ev.target;
       while (target) {
@@ -357,16 +360,16 @@ VIEWER_HTML = b"""<!doctype html>
         target = target.parentNode;
       }
       var now = new Date().getTime();
-      if (now - lastTap < 400) { return; }   // swallow the synthetic click after touch
-      lastTap = now;
+      if (ev.type === 'touchend') {
+        lastTouch = now;
+      } else if (now - lastTouch < 500) {
+        return;  // swallow the synthetic click after touch
+      }
       tapAt(ev);
       if (ev.preventDefault) { ev.preventDefault(); }
     };
-    if ('ontouchstart' in window) {
-      document.body.addEventListener('touchend', onTap, false);
-    } else {
-      document.body.addEventListener('click', onTap, false);
-    }
+    document.body.addEventListener('touchend', onTap, false);
+    document.body.addEventListener('click', onTap, false);
   }
 
   // ---- Joy-Con / keyboard / touch-pad input -> Mac keys (--keys) ----
@@ -473,18 +476,24 @@ VIEWER_HTML = b"""<!doctype html>
       window.clearTimeout(ptrTimer);
       ptrTimer = window.setTimeout(function () { ptr.style.display = 'none'; }, 2500);
     };
+    var inBadSecret = false;
     var inputConnect = function () {
       try { inWs = new WebSocket(wsBase + '/input'); } catch (e) { inState = 'keys: no ws'; return; }
       inWs.onopen = function () { inWs.send('auth:' + CLICK_SECRET); };
       inWs.onmessage = function (ev) {
         var t = String(ev.data);
-        if (t === 'ok') { inReady = true; inState = 'keys'; return; }
+        if (t === 'ok') { inReady = true; inState = 'keys'; probeSent = {}; return; }
         if (t === 'kb') { openKb(); return; }
         if (t.indexOf('c:') === 0) { showPointer(t.substring(2)); return; }
-        if (t.indexOf('err:') === 0) { tapError = t.substring(4); }
+        if (t.indexOf('err:') === 0) {
+          tapError = t.substring(4);
+          if (tapError === 'bad secret') { inBadSecret = true; }
+        }
       };
       inWs.onclose = function () {
-        inReady = false; inState = 'keys...';
+        inReady = false;
+        if (inBadSecret) { inState = 'keys: bad secret'; return; }
+        inState = 'keys...';
         window.setTimeout(inputConnect, 1000);
       };
     };
@@ -698,6 +707,9 @@ def jpeg_size(data: bytes) -> tuple[int, int] | None:
             i += 1
             continue
         marker = data[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
         if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
                       0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
             h = int.from_bytes(data[i + 5:i + 7], "big")
@@ -707,6 +719,8 @@ def jpeg_size(data: bytes) -> tuple[int, int] | None:
             i += 2
             continue
         seg = int.from_bytes(data[i + 2:i + 4], "big")
+        if seg < 2:
+            return None
         i += 2 + seg
     return None
 
@@ -789,6 +803,40 @@ ACCESSIBILITY_HELP = ("grant Accessibility to the app that launched the server: 
 
 
 _ax_checked: list = [float("-inf"), None]  # when, and what AXIsProcessTrusted said
+_ax_lock = threading.Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _ax_libs():
+    """ApplicationServices + CoreFoundation via ctypes (macOS only), or None."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    try:
+        ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/"
+                         "ApplicationServices")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    except OSError:
+        return None
+    ax.AXIsProcessTrusted.restype = ctypes.c_bool
+    ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+    ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+    ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
+    ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int32]
+    ax.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+    ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+    ax.AXUIElementCopyAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                                 ctypes.POINTER(ctypes.c_void_p)]
+    cf.CFDictionaryCreate.restype = ctypes.c_void_p
+    cf.CFDictionaryCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                                      ctypes.POINTER(ctypes.c_void_p), ctypes.c_long,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    return SimpleNamespace(ax=ax, cf=cf, ctypes=ctypes)
 
 
 def accessibility_trusted(prompt: bool = False) -> bool | None:
@@ -801,32 +849,30 @@ def accessibility_trusted(prompt: bool = False) -> bool | None:
     if sys.platform != "darwin":
         return None
     now = time.monotonic()
-    if not prompt and now - _ax_checked[0] < 1.0:
-        # asked on every key press and pointer move (30 a second): one real
-        # check a second is enough, and a newly granted permission still shows up
-        return _ax_checked[1]
-    import ctypes
+    if not prompt:
+        with _ax_lock:
+            if now - _ax_checked[0] < 1.0:
+                # asked on every key press and pointer move (30 a second): one real
+                # check a second is enough, and a newly granted permission still shows up
+                return _ax_checked[1]
+    libs = _ax_libs()
+    if libs is None:
+        return None
+    ax, cf, ctypes = libs.ax, libs.cf, libs.ctypes
     try:
-        ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/"
-                         "ApplicationServices")
         if not prompt:
-            ax.AXIsProcessTrusted.restype = ctypes.c_bool
-            _ax_checked[:] = now, bool(ax.AXIsProcessTrusted())
-            return _ax_checked[1]
-        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-        cf.CFDictionaryCreate.restype = ctypes.c_void_p
-        cf.CFDictionaryCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-                                          ctypes.POINTER(ctypes.c_void_p), ctypes.c_long,
-                                          ctypes.c_void_p, ctypes.c_void_p]
-        cf.CFRelease.argtypes = [ctypes.c_void_p]
+            trusted = bool(ax.AXIsProcessTrusted())
+            with _ax_lock:
+                _ax_checked[:] = now, trusted
+            return trusted
         keys = (ctypes.c_void_p * 1)(ctypes.c_void_p.in_dll(ax, "kAXTrustedCheckOptionPrompt").value)
         values = (ctypes.c_void_p * 1)(ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue").value)
         options = cf.CFDictionaryCreate(
             None, keys, values, 1,
             ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")),
             ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryValueCallBacks")))
-        ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
-        ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+        if not options:
+            return None
         try:
             return bool(ax.AXIsProcessTrustedWithOptions(options))
         finally:
@@ -974,12 +1020,13 @@ def quartz_text(text: str) -> None:
         raise OSError("CoreGraphics unavailable")
     chunks, chunk = [], []
     for char in text:  # a chunk boundary must not split a surrogate pair
-        units = len(char.encode("utf-16-le")) // 2
+        encoded = char.encode("utf-16-le")
+        units = len(encoded) // 2
         if len(chunk) + units > 20:  # events carry at most 20 UTF-16 units
             chunks.append(chunk)
             chunk = []
-        chunk.extend(int.from_bytes(char.encode("utf-16-le")[i:i + 2], "little")
-                     for i in range(0, units * 2, 2))
+        chunk.extend(int.from_bytes(encoded[i:i + 2], "little")
+                     for i in range(0, len(encoded), 2))
     if chunk:
         chunks.append(chunk)
     for chunk in chunks:
@@ -1222,30 +1269,16 @@ def focused_text_field() -> bool | None:
     boxes never match. Password fields don't count, because the Switch keyboard's
     text would cross the LAN over plain HTTP.
     """
-    if sys.platform != "darwin":
+    libs = _ax_libs()
+    if libs is None:
         return None
-    import ctypes
-    try:
-        ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/"
-                         "ApplicationServices")
-        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    except OSError:
-        return None
+    ax, cf, ctypes = libs.ax, libs.cf, libs.ctypes
     utf8 = 0x08000100
-    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-    cf.CFStringGetCString.restype = ctypes.c_bool
-    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
-    cf.CFRelease.argtypes = [ctypes.c_void_p]
-    ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
-    ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int32]
-    ax.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
-    ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
-    ax.AXUIElementCopyAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                                                 ctypes.POINTER(ctypes.c_void_p)]
 
     def copy(element, name: bytes):
         key = cf.CFStringCreateWithCString(None, name, utf8)
+        if not key:
+            return None
         value = ctypes.c_void_p()
         err = ax.AXUIElementCopyAttributeValue(element, key, ctypes.byref(value))
         cf.CFRelease(key)
@@ -1265,6 +1298,8 @@ def focused_text_field() -> bool | None:
         return None
     # ask the app itself: the system-wide element fails with -25204 on macOS 27
     app = ax.AXUIElementCreateApplication(pid)
+    if not app:
+        return None
     ax.AXUIElementSetMessagingTimeout(app, 0.25)  # a hung app must not stall us
     focused = copy(app, b"AXFocusedUIElement")
     cf.CFRelease(app)
@@ -1312,6 +1347,7 @@ class KeyInjector:
         self.connections = 0
         self._holders: dict[str, dict[tuple, float]] = {}  # mac key -> {(conn, name): t}
         self._lock = threading.Lock()
+        self._text_lock = threading.Lock()
         self._stop = threading.Event()
         threading.Thread(target=self._expire_loop, daemon=True).start()
 
@@ -1328,7 +1364,7 @@ class KeyInjector:
             self.stats["failed"] += 1
 
     def type_text(self, text: str) -> str | None:
-        """Type Switch keyboard text on the Mac; returns an error for the viewer, or None."""
+        """Type Switch keyboard text on the host; returns an error for the viewer, or None."""
         if not self.text_enabled:
             return None
         text = clean_text(text)
@@ -1341,14 +1377,17 @@ class KeyInjector:
             if accessibility_trusted() is False:
                 self.stats["failed"] += 1
                 return "Accessibility permission missing"
+        # typing sleeps between chunks/remaps: never hold self._lock across it
+        with self._text_lock:
             try:
                 self.text_poster(text)
             except OSError:
-                self.stats["failed"] += 1
+                with self._lock:
+                    self.stats["failed"] += 1
         return None
 
-    def add_socket(self, sock: socket.socket) -> threading.Lock:
-        lock = threading.Lock()
+    def add_socket(self, sock: socket.socket, lock: threading.Lock | None = None) -> threading.Lock:
+        lock = lock or threading.Lock()
         with self._lock:
             self._sockets[sock] = lock
         return lock
@@ -1359,11 +1398,13 @@ class KeyInjector:
 
     def after_click(self) -> None:
         """A click just happened: if it focused a text field, prompt the viewer."""
-        if self.text_enabled:
-            threading.Timer(self.focus_delay_s, self._prompt_if_text_field).start()
+        if self.text_enabled and not self._stop.is_set():
+            timer = threading.Timer(self.focus_delay_s, self._prompt_if_text_field)
+            timer.daemon = True
+            timer.start()
 
     def _prompt_if_text_field(self) -> None:
-        if not self.focus_check():
+        if self._stop.is_set() or not self.focus_check():
             return
         with self._lock:
             self.stats["keyboard_prompts"] += 1
@@ -1409,10 +1450,14 @@ class KeyInjector:
 
     def pointer_message(self) -> bytes | None:
         """Where the pointer is on the captured screen, as 'c:<0..1>,<0..1>' for the viewer."""
-        if not self.bounds or not self.last_pointer:
+        with self._lock:
+            bounds, pointer = self.bounds, self.last_pointer
+        if not bounds or not pointer:
             return None
-        bx, by, bw, bh = self.bounds
-        x, y = self.last_pointer
+        bx, by, bw, bh = bounds
+        if not bw or not bh:
+            return None
+        x, y = pointer
         return b"c:%.4f,%.4f" % ((x - bx) / bw, (y - by) / bh)
 
     def press(self, conn, name: str, down: bool) -> str | None:
@@ -1575,18 +1620,21 @@ class Clicker:
         and the pointer mapped to the geometry the server started with.
         """
         now = time.monotonic()
-        if self.screen is None or now - self._refreshed < 1.0:
-            return
-        self._refreshed = now
-        match = [d for d in mac_displays() if d["screen"] == self.screen]
+        with self._lock:
+            if self.screen is None or now - self._refreshed < 1.0:
+                return
+            self._refreshed = now
+            screen = self.screen
+        match = [d for d in mac_displays() if d["screen"] == screen]
         if not match:
             return
         size = match[0]["size"]
-        origin = match[0]["origin"] if self.follow_origin else self.origin
-        if (size, origin) != (self.display_size, self.origin):
-            self.display_size, self.origin = size, origin
-            print(f"[click] screen {self.screen} is now {size[0]}x{size[1]} points at "
-                  f"{origin[0]},{origin[1]}", flush=True)
+        with self._lock:
+            origin = match[0]["origin"] if self.follow_origin else self.origin
+            if (size, origin) != (self.display_size, self.origin):
+                self.display_size, self.origin = size, origin
+                print(f"[click] screen {screen} is now {size[0]}x{size[1]} points at "
+                      f"{origin[0]},{origin[1]}", flush=True)
 
     def check_secret(self, candidate: str) -> bool:
         return hmac.compare_digest(str(candidate).encode(), self.secret.encode())
@@ -1627,8 +1675,9 @@ class Clicker:
         # ffmpeg downscale and the page letterbox both cancel out)
         self.refresh()
         nx, ny = x / fw, y / fh
-        dw, dh = self.display_size or (fw, fh)
-        ox, oy = self.origin
+        with self._lock:
+            dw, dh = self.display_size or (fw, fh)
+            ox, oy = self.origin
         px = ox + min(max(0, int(round(nx * dw))), dw - 1)
         py = oy + min(max(0, int(round(ny * dh))), dh - 1)
 
@@ -1648,12 +1697,13 @@ class Clicker:
                     self.stats["failed"] += 1
                 return 502, {"error": f"click failed: {exc}"}
 
+        click = {"nx": round(nx, 4), "ny": round(ny, 4),
+                 "px": px, "py": py,
+                 "result": result, "ts": round(time.time(), 2)}
         with self._lock:
             self.stats["synthesized"] += 1
-            self.last_click = {"nx": round(nx, 4), "ny": round(ny, 4),
-                               "px": px, "py": py,
-                               "result": result, "ts": round(time.time(), 2)}
-        return 200, {"ok": True, "click": self.last_click}
+            self.last_click = click
+        return 200, {"ok": True, "click": click}
 
 
 class JpegStreamSplitter:
@@ -1775,7 +1825,7 @@ class Hub:
         self.duplicates = 0      # of those, identical to the one before: not sent
         self.restarts = 0
         self.proc: subprocess.Popen | None = None
-        self.stderr_tail: list[str] = []
+        self.stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
         self.started = time.time()
         self.frame_id = 0
         self.no_frames_warn_s = 8.0
@@ -1814,7 +1864,7 @@ class Hub:
                     healthy = self._proc_frames and now - self._spawned > 10
                     backoff = 1.0 if healthy else min(backoff * 2, 15.0)
                     code = proc.returncode if proc else None
-                    why = next((l for l in reversed(self.stderr_tail) if l), "")
+                    why = next((l for l in reversed(list(self.stderr_tail)) if l), "")
                     self.stderr_tail.append(f"capture process exited ({code})")
                     print(f"[src ] capture exited ({code})" + (f": {why}" if why else "") +
                           f"; restarting in {backoff:g} s", flush=True)
@@ -1825,7 +1875,8 @@ class Hub:
                         print(f"[src ] cannot start capture: {exc}", flush=True)
                         exited_at = now
                         continue
-                    self.restarts += 1
+                    if not self._stopping.is_set():
+                        self.restarts += 1
                     exited_at, warned = None, False
                 continue
             if not self._proc_frames and not warned \
@@ -1852,7 +1903,6 @@ class Hub:
         try:
             for line in proc.stderr:
                 self.stderr_tail.append(line.decode("utf-8", "replace").rstrip())
-                del self.stderr_tail[:-20]
         except ValueError:  # closed under us
             pass
         finally:
@@ -1877,17 +1927,21 @@ class Hub:
                     break
                 for frame in splitter.feed(chunk):
                     if self.tiles:
-                        self._publish_tile(frame, count % (self.tiles[0] * self.tiles[1]))
+                        if len(frame) < 64:
+                            continue
+                        self._publish_tile(frame, count % (self.tiles[0] * self.tiles[1]), proc)
                     else:
-                        self._publish(frame)
+                        self._publish(frame, proc)
                     count += 1
         finally:
             proc.stdout.close()
 
-    def _publish(self, frame: bytes) -> None:
+    def _publish(self, frame: bytes, proc: subprocess.Popen | None = None) -> None:
         if len(frame) < 64:  # truncated tail: not a frame
             return
         with self.lock:
+            if proc is not None and proc is not self.proc:
+                return
             self.frames += 1
             self._proc_frames += 1
             self._last_frame = time.monotonic()
@@ -1903,11 +1957,16 @@ class Hub:
         for client in clients:
             client.offer(frame)
 
-    def _publish_tile(self, tile: bytes, index: int) -> None:
+    def _publish_tile(self, tile: bytes, index: int,
+                      proc: subprocess.Popen | None = None) -> None:
         """One tile of a picture. Changes become visible together once the last tile
         of the picture arrives, so a viewer never draws half of an update."""
+        if len(tile) < 64:
+            return
         cols, rows = self.tiles
         with self.lock:
+            if proc is not None and proc is not self.proc:
+                return
             self._proc_frames += 1
             self._last_frame = time.monotonic()
             if index == 0:
@@ -2129,6 +2188,7 @@ class WSClientParser:
         self.buf = bytearray()
         self.max_message = max_message
         self.fragment = bytearray()
+        self._in_fragment = False
 
     def feed(self, data: bytes) -> list[tuple[str, bytes]]:
         self.buf.extend(data)
@@ -2162,14 +2222,18 @@ class WSClientParser:
             if opcode == 0xA:
                 continue  # pong: the browser's reply to our keep-alive ping
             if opcode == 0x0:
-                if not self.fragment: raise ValueError("unexpected continuation")
+                if not self._in_fragment: raise ValueError("unexpected continuation")
                 self.fragment.extend(payload)
                 if final:
-                    events.append(("text", bytes(self.fragment))); self.fragment.clear()
+                    events.append(("text", bytes(self.fragment)))
+                    self.fragment.clear()
+                    self._in_fragment = False
             elif opcode == 0x1:
-                if self.fragment: raise ValueError("nested websocket fragment")
+                if self._in_fragment: raise ValueError("nested websocket fragment")
                 if final: events.append(("text", payload))
-                else: self.fragment.extend(payload)
+                else:
+                    self.fragment.extend(payload)
+                    self._in_fragment = True
             else:
                 raise ValueError("unsupported websocket opcode")
             if len(self.fragment) > self.max_message:
@@ -2180,7 +2244,29 @@ class WSClientParser:
 # A tile message on /ws: this byte, the tile index, how many more tiles follow in
 # the batch, then the JPEG. A whole frame starts with the JPEG's own 0xFF instead.
 TILE_MAGIC = 0x54
+WS_IDLE_S = 10.0     # /ws: ping after this long without traffic; three in a row close it
 INPUT_IDLE_S = 15.0  # /input: ping after this long without a message; three in a row close it
+
+
+def _send_mjpeg_frame(sock: socket.socket, frame: bytes) -> None:
+    """Send one multipart JPEG frame with minimal syscalls and no full-frame copy."""
+    header = (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+              + str(len(frame)).encode() + b"\r\n\r\n")
+    if hasattr(sock, "sendmsg"):
+        parts = [memoryview(header), memoryview(frame), memoryview(b"\r\n")]
+        while parts:
+            sent = sock.sendmsg(parts)
+            if sent <= 0:
+                raise ConnectionError("mjpeg send returned zero")
+            while parts and sent >= len(parts[0]):
+                sent -= len(parts[0])
+                parts.pop(0)
+            if parts and sent:
+                parts[0] = parts[0][sent:]
+    else:
+        sock.sendall(header)
+        sock.sendall(frame)
+        sock.sendall(b"\r\n")
 
 
 def make_handler(hub: Hub, clicker: "Clicker | None" = None,
@@ -2194,6 +2280,7 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 10.0  # prevent stalled HTTP requests from holding threads forever
         # Nagle would hold the tail of each frame back until the previous segment
         # is acknowledged; frames and input messages should leave at once.
         disable_nagle_algorithm = True
@@ -2304,7 +2391,7 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                     "uptime_s": round(time.time() - hub.started, 1),
                     "source_alive": bool(hub.proc and hub.proc.poll() is None),
                     "source_exit_code": hub.proc.returncode if hub.proc else None,
-                    "source_stderr": hub.stderr_tail[-3:],
+                    "source_stderr": list(hub.stderr_tail)[-3:],
                     "frame_size": hub.frame_size,
                     "clicks": clicker.stats if clicker else None,
                     "clicks_enabled": clicker is not None,
@@ -2340,11 +2427,9 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                                 if readable and not self.connection.recv(1, socket.MSG_PEEK):
                                     break
                                 continue
-                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
-                        self.wfile.write(b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n")
-                        self.wfile.write(frame + b"\r\n")
+                        _send_mjpeg_frame(self.connection, frame)
                         client.count(frame)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
                     hub.remove_client(client)
@@ -2358,11 +2443,12 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                 last_sent = -1
                 tiles_sent: dict[int, int] = {}  # tile index -> version this viewer has
                 last_ping = time.monotonic()
+                silent = 0
                 self.connection.setblocking(False)
                 try:
                     while True:
                         readable, _, _ = select.select(
-                            [self.connection, client.wakeup_fd], [], [], 10.0)
+                            [self.connection, client.wakeup_fd], [], [], WS_IDLE_S)
                         timed_out = not readable
                         if client.wakeup_fd in readable:
                             client.drain_wakeup()
@@ -2374,6 +2460,7 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                             if data == b"":
                                 break
                             if data is not None:
+                                silent = 0
                                 for kind, payload in parser.feed(data):
                                     if kind == "close":
                                         ws_send_frame(self.connection, payload[:125], 0x8)
@@ -2422,7 +2509,10 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                         if frame is not None:
                             ws_send_frame(self.connection, frame)
                             client.count(frame)
-                        elif not pull and timed_out and time.monotonic() - last_ping >= 10:
+                        elif timed_out and time.monotonic() - last_ping >= WS_IDLE_S:
+                            silent += 1
+                            if silent > 2:
+                                break
                             ws_send_frame(self.connection, b"", opcode=0x9)
                             last_ping = time.monotonic()
                 except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
@@ -2451,7 +2541,7 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
             parser = WSClientParser()
             authed = False
             budget, refill = 60.0, time.monotonic()  # ~60 events/s per socket
-            send_lock = injector.add_socket(self.connection)
+            send_lock = threading.Lock()
 
             def send(payload: bytes, opcode: int = 0x1) -> None:
                 with send_lock:  # a keyboard prompt may arrive from a timer thread
@@ -2487,6 +2577,7 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                         if not authed:
                             if text.startswith("auth:") and clicker.check_secret(text[5:]):
                                 authed = True
+                                injector.add_socket(self.connection, send_lock)
                                 send(b"ok")
                                 continue
                             clicker.reject(ip)
@@ -2508,8 +2599,10 @@ def make_handler(hub: Hub, clicker: "Clicker | None" = None,
                                 continue
                             if err:
                                 send(b"err:" + err.encode())
-                            elif injector.pointer_message():
-                                send(injector.pointer_message())
+                            else:
+                                msg = injector.pointer_message()
+                                if msg:
+                                    send(msg)
                         elif text.startswith("t:"):
                             err = injector.type_text(text[2:])
                             if err:
@@ -2548,10 +2641,10 @@ def dns_answer(data: bytes, answer: str, wanted: set[str]) -> bytes | None:
         qtype, qclass = struct.unpack(">HH", data[pos:pos + 4])
         question = data[12:pos + 4]
         name = ".".join(labels).lower()
-        if qtype != 1:  # NOERROR/NODATA for non-A queries
-            return struct.pack(">HHHHHH", tid, 0x8180, 1, 0, 0, 0) + question
         if wanted and name not in wanted:
             return struct.pack(">HHHHHH", tid, 0x8183, 1, 0, 0, 0) + question
+        if qtype != 1:  # NOERROR/NODATA for non-A queries
+            return struct.pack(">HHHHHH", tid, 0x8180, 1, 0, 0, 0) + question
         rr = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 30, 4) + socket.inet_aton(answer)
         return struct.pack(">HHHHHH", tid, 0x8180, 1, 1, 0, 0) + question + rr
     except (IndexError, struct.error, OSError, UnicodeError):
@@ -2622,7 +2715,7 @@ def default_capture_cmd(width: int, height: int, fps: int, quality: int,
     ]
 
 
-def mac_capture_cmd(index: int, width: int, height: int, fps: int, quality: int,
+def mac_capture_cmd(index: str, width: int, height: int, fps: int, quality: int,
                     sharp: bool = False, stretch: bool = False, gray: bool = False,
                     tiles: tuple[int, int] | None = None) -> list[str]:
     """macOS: AVFoundation screen device -> MJPEG on stdout.
@@ -2893,6 +2986,16 @@ def main() -> int:
         args.height = ph
     if args.fps is None:
         args.fps = pf
+    if args.width <= 0 or args.height <= 0:
+        raise SystemExit("--width and --height must be positive")
+    if args.fps <= 0:
+        raise SystemExit("--fps must be positive")
+    if not 1 <= args.quality <= 100:
+        raise SystemExit("--quality must be between 1 and 100")
+    if not 1 <= args.port <= 65535:
+        raise SystemExit("--port must be between 1 and 65535")
+    if not 0 <= args.dns_port <= 65535:
+        raise SystemExit("--dns-port must be between 0 and 65535")
     if args.tiles:
         # every tile must come out the same, even-sided size
         args.width -= args.width % (2 * args.tiles[0])
@@ -2996,7 +3099,9 @@ def main() -> int:
         raise SystemExit(_bind_help("HTTP", args.bind, args.port, exc))
     server.daemon_threads = True
     if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_UID"):
-        uid, gid = int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "0"))
+        import pwd
+        uid = int(os.environ["SUDO_UID"])
+        gid = int(os.environ["SUDO_GID"]) if os.environ.get("SUDO_GID") else pwd.getpwuid(uid).pw_gid
         try:
             os.setgroups([])
         except OSError:
@@ -3067,7 +3172,7 @@ def main() -> int:
               flush=True)
         if args.text:
             print("[text] Switch keyboard ON: - or kbd opens it; any text can be typed on this "
-                  "Mac, sent over plain HTTP", flush=True)
+                  "host, sent over plain HTTP", flush=True)
     def _terminate(signum, frame):
         raise KeyboardInterrupt  # run the finally below: ffmpeg is in its own session
     signal.signal(signal.SIGTERM, _terminate)
@@ -3081,6 +3186,9 @@ def main() -> int:
         if injector:
             injector.close()
         hub.stop()
+        server.server_close()
+        if dns_sock:
+            dns_sock.close()
     return 0
 
 
@@ -3103,13 +3211,22 @@ def _lan_ip() -> str:
         s.close()
 
 
+def _strip_host_port(host: str) -> str:
+    host = host.strip().lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
 def _allowed_hosts(bind: str, lan_ip: str, allow_hosts: list[str]) -> set[str]:
     """Build Host values, replacing wildcard binds with the effective LAN IP."""
-    hosts = {"localhost", "127.0.0.1", "conntest.nintendowifi.net",
+    hosts = {"localhost", "127.0.0.1", "::1", "conntest.nintendowifi.net",
              "ctest.cdn.nintendo.net", lan_ip.lower()}
     if bind not in ("0.0.0.0", "::"):
-        hosts.add(bind.lower())
-    hosts.update(h.lower().split(":", 1)[0] for h in allow_hosts)
+        hosts.add(_strip_host_port(bind))
+    hosts.update(_strip_host_port(h) for h in allow_hosts)
     return hosts
 
 
