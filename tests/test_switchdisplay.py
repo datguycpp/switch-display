@@ -698,6 +698,14 @@ class Tests(unittest.TestCase):
     def test_viewer_draws_tiles_in_place_and_asks_after_the_batch(self):
         self._viewer_case("tiles", tiles=(4, 4))
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_viewer_suppresses_synthetic_click_after_touch(self):
+        self._viewer_case("taps")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_viewer_stops_reconnecting_input_on_bad_secret(self):
+        self._viewer_case("badsecret")
+
     def test_tile_and_gray_capture_commands(self):
         vf = switchdisplay._scale_filter(960, 540, False, gray=True, tiles=(4, 3))
         self.assertEqual(vf, "scale=960:540:force_original_aspect_ratio=decrease:"
@@ -1079,6 +1087,113 @@ class Tests(unittest.TestCase):
         # a frame cut short by a capture restart is dropped, not glued to the next one
         splitter = switchdisplay.JpegStreamSplitter()
         self.assertEqual(list(splitter.feed(jpeg[:-6] + jpeg)), [jpeg])
+
+    def test_jpeg_size_handles_fill_bytes_and_bad_segment_length(self):
+        data = b"\xff\xd8\xff\xff\xc0\x00\x11\x08\x02\x1c\x03\xc0\xff\xd9"
+        self.assertEqual(switchdisplay.jpeg_size(data), (960, 540))
+        bad = b"\xff\xd8\xff\xe1\x00\x01" + b"\x00" * 16 + b"\xff\xd9"
+        self.assertIsNone(switchdisplay.jpeg_size(bad))
+
+    def test_websocket_parser_accepts_empty_first_fragment(self):
+        def frame(op, payload, final=True):
+            mask = b"abcd"
+            return bytes([(0x80 if final else 0) | op, 0x80 | len(payload)]) + mask + bytes(
+                c ^ mask[i % 4] for i, c in enumerate(payload))
+        p = switchdisplay.WSClientParser()
+        self.assertEqual(p.feed(frame(1, b"", final=False) + frame(0, b"ok")), [("text", b"ok")])
+
+    def test_allowed_hosts_supports_ipv6(self):
+        hosts = switchdisplay._allowed_hosts("0.0.0.0", "192.0.2.9", ["[::1]:8090", "2001:db8::1"])
+        self.assertIn("::1", hosts)
+        self.assertIn("2001:db8::1", hosts)
+
+    def test_dns_answer_nxdomain_for_unwanted_non_a_query(self):
+        name = b"\x04evil\x07example\x00"
+        packet = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + name + b"\x00\x1c\x00\x01"
+        resp = switchdisplay.dns_answer(packet, "192.0.2.1", {"conntest.nintendowifi.net"})
+        self.assertEqual(struct.unpack(">H", resp[2:4])[0], 0x8183)
+
+    def test_type_text_does_not_hold_injector_lock_and_zero_bounds_safe(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow_text(_):
+            started.set()
+            release.wait(2)
+
+        inj = switchdisplay.KeyInjector({}, dry_run=False, bounds=(0, 0, 0, 0),
+                                        text_enabled=True, text_poster=slow_text)
+        inj.last_pointer = (0.0, 0.0)
+        try:
+            self.assertIsNone(inj.pointer_message())
+            with unittest.mock.patch.object(switchdisplay, "accessibility_trusted", return_value=True):
+                t = threading.Thread(target=inj.type_text, args=("hi",))
+                t.start()
+                self.assertTrue(started.wait(1))
+                # snapshot() acquires self._lock and must not block on slow text typing
+                self.assertEqual(inj.snapshot()["stats"]["typed"], 2)
+                release.set()
+                t.join(2)
+        finally:
+            release.set()
+            inj.close()
+
+    def test_cli_rejects_out_of_range_numeric_flags(self):
+        for bad in (["--width", "0"], ["--height", "-1"], ["--fps", "0"],
+                    ["--quality", "101"], ["--port", "0"], ["--dns-port", "70000"]):
+            with unittest.mock.patch("sys.argv", ["switchdisplay", *bad]):
+                with self.assertRaises(SystemExit):
+                    switchdisplay.main()
+
+    def test_pull_ws_pings_and_closes_silent_client(self):
+        hub = switchdisplay.Hub([])
+        server = ThreadingHTTPServer(("127.0.0.1", 0), switchdisplay.make_handler(
+            hub, None, {"127.0.0.1"}))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with unittest.mock.patch.object(switchdisplay, "WS_IDLE_S", 0.1):
+                sock = socket.create_connection(("127.0.0.1", server.server_port))
+                sock.settimeout(5)
+                sock.sendall(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                             b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                             b"Sec-WebSocket-Version: 13\r\n\r\n")
+                self.assertIn(b"101", sock.recv(4096))
+                mask = b"\x01\x02\x03\x04"
+                pull = b"pull"
+                sock.sendall(bytes([0x81, 0x80 | len(pull)]) + mask +
+                             bytes(c ^ mask[i % 4] for i, c in enumerate(pull)))
+                data = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                sock.close()
+                self.assertEqual(data, b"\x89\x00\x89\x00")
+                self.assertTrue(self._wait(lambda: len(hub.clients) == 0))
+        finally:
+            server.shutdown(); server.server_close()
+
+    def test_unauthenticated_input_socket_gets_no_keyboard_prompt(self):
+        inj = switchdisplay.KeyInjector({}, dry_run=True, text_enabled=True,
+                                        focus_check=lambda: True, focus_delay_s=0.01)
+        clicker = switchdisplay.Clicker("sekrit", None, (0, 0), True)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), switchdisplay.make_handler(
+            switchdisplay.Hub([]), clicker, {"127.0.0.1"}, set(), inj))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sock = socket.create_connection(("127.0.0.1", server.server_port))
+            sock.settimeout(0.3)
+            sock.sendall(b"GET /input HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                         b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         b"Sec-WebSocket-Version: 13\r\n\r\n")
+            self.assertIn(b"101", sock.recv(4096))
+            inj.after_click()
+            time.sleep(0.1)
+            with self.assertRaises(socket.timeout):
+                sock.recv(16)
+            sock.close()
+        finally:
+            server.shutdown(); server.server_close(); inj.close()
 
 
 

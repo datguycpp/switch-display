@@ -5,11 +5,19 @@
 var fs = require('fs'), vm = require('vm'), assert = require('assert');
 
 function browser(search) {
-  var now = 0, timers = [], env = {sockets: [], created: [], pads: [], images: [], draws: []};
+  var now = 0, timers = [], env = {sockets: [], created: [], pads: [], images: [], draws: [], xhrs: []};
   function element(tag) {
+    var listeners = {};
     return {
       tag: tag, style: {}, className: '', value: '',
-      addEventListener: function () {}, appendChild: function (c) { c.parentNode = this; },
+      listeners: listeners,
+      addEventListener: function (type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      dispatch: function (type, ev) {
+        var list = listeners[type] || [], i;
+        ev.type = type;
+        for (i = 0; i < list.length; i++) { list[i](ev); }
+      },
+      appendChild: function (c) { c.parentNode = this; },
       removeChild: function () {},
       getContext: function () {
         return {drawImage: function (img, x, y) { env.draws.push([x, y]); }};
@@ -22,6 +30,10 @@ function browser(search) {
   var byId = {};
   function WebSocket(url) { this.url = url; this.sent = []; this.readyState = 1; env.sockets.push(this); }
   WebSocket.prototype.send = function (message) { this.sent.push(message); };
+  function XMLHttpRequest() { this.headers = {}; env.xhrs.push(this); }
+  XMLHttpRequest.prototype.open = function (method, url) { this.method = method; this.url = url; };
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) { this.headers[k] = v; };
+  XMLHttpRequest.prototype.send = function (body) { this.body = body; };
   function timer(fn, ms, repeat) { timers.push({fn: fn, ms: ms, at: now + ms, repeat: repeat}); return timers.length; }
   function FakeDate() {}
   FakeDate.prototype.getTime = function () { return now; };
@@ -42,7 +54,7 @@ function browser(search) {
     },
     navigator: {getGamepads: function () { return env.pads; }},
     location: {protocol: 'http:', host: 'mac', search: search},
-    XMLHttpRequest: function () {}, Blob: function () {},
+    XMLHttpRequest: XMLHttpRequest, Blob: function () {},
     // decoding is up to the test: it calls onload on env.images entries
     Image: function () { this.width = 240; this.height = 134; env.images.push(this); }
   };
@@ -136,6 +148,9 @@ cases.tiles = function (script) {
   ws = stream(env)[0];
   ws.onopen();
   assert.deepStrictEqual(ws.sent, ['pull']);
+  ws.onmessage({data: new Uint8Array([0x54, 0]).buffer});          // too short: ignored
+  ws.onmessage({data: new Uint8Array([0xFF, 0xD8, 0xFF, 0xD9]).buffer});  // bad magic: ignored
+  assert.strictEqual(env.images.length, 0, 'malformed tile packets are dropped');
   ws.onmessage({data: tile(1, 2)});
   ws.onmessage({data: tile(6, 1)});
   ws.onmessage({data: tile(15, 0)});
@@ -147,6 +162,58 @@ cases.tiles = function (script) {
   assert.deepStrictEqual(env.draws, [[240, 0], [720, 402]]);
   canvas = env.context.document.getElementById('c');
   assert.deepStrictEqual([canvas.width, canvas.height], [960, 536]);
+};
+
+// Touches fire immediately and suppress a synthetic click for 500 ms;
+// standalone clicks (and clicks after 500 ms) still fire.
+cases.taps = function (script) {
+  var env = browser(''), ws, body, canvas;
+  vm.runInNewContext(script, env.context);
+  ws = stream(env)[0];
+  ws.onopen();
+  ws.onmessage({data: frame()});
+  env.images[0].onload();
+  body = env.context.document.body;
+  canvas = env.context.document.getElementById('c');
+
+  body.dispatch('click', {target: canvas, clientX: 50, clientY: 50});
+  assert.strictEqual(env.xhrs.length, 1, 'standalone click fires a tap');
+  assert.strictEqual(env.xhrs[0].url, '/click');
+
+  env.advance(100);
+  body.dispatch('touchend', {target: canvas, changedTouches: [{clientX: 25, clientY: 25}]});
+  assert.strictEqual(env.xhrs.length, 2, 'touchend fires a tap');
+
+  env.advance(100);
+  body.dispatch('click', {target: canvas, clientX: 25, clientY: 25});
+  assert.strictEqual(env.xhrs.length, 2, 'synthetic click within 500 ms is suppressed');
+
+  env.advance(399);
+  body.dispatch('click', {target: canvas, clientX: 25, clientY: 25});
+  assert.strictEqual(env.xhrs.length, 2, 'click at 499 ms after touch is still suppressed');
+
+  env.advance(1);
+  body.dispatch('click', {target: canvas, clientX: 25, clientY: 25});
+  assert.strictEqual(env.xhrs.length, 3, 'click at 500 ms after touch fires');
+
+  body.dispatch('touchend', {target: {className: 'ui'}, changedTouches: [{clientX: 25, clientY: 25}]});
+  assert.strictEqual(env.xhrs.length, 3, 'taps on UI controls are ignored');
+};
+
+// /input stops reconnecting on err:bad secret, but retries after a normal close.
+cases.badsecret = function (script) {
+  var env = browser(''), inputs;
+  vm.runInNewContext(script, env.context);
+  inputs = function () { return env.sockets.filter(function (s) { return /\/input$/.test(s.url); }); };
+  inputs()[0].onopen();
+  inputs()[0].onclose();
+  env.advance(1000);
+  assert.strictEqual(inputs().length, 2, 'normal close reconnects after 1 s');
+  inputs()[1].onopen();
+  inputs()[1].onmessage({data: 'err:bad secret'});
+  inputs()[1].onclose();
+  env.advance(5000);
+  assert.strictEqual(inputs().length, 2, 'bad secret stops reconnect loop');
 };
 
 cases[process.argv[2]](fs.readFileSync(process.argv[3], 'utf8'));
