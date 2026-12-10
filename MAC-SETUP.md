@@ -259,7 +259,8 @@ sudo python3 switchdisplay.py --preset mac-mirror --screen 0 \
 
 | Switch input | Name | Default Mac key |
 |---|---|---|
-| Left stick / D-pad / touch stick up, left, down, right | `up` `left` `down` `right` | W A S D |
+| Left stick / touch stick up, left, down, right | `up` `left` `down` `right` | W A S D |
+| D-pad / USB arrow keys up, left, down, right | `dpad-up` `dpad-left` `dpad-down` `dpad-right` | Up, Left, Down, Right arrow keys |
 | Right stick | (not remappable) | moves the Mac's pointer |
 | ZR, right-stick press | `btn-zr` `btn-rstick` | left mouse button (hold to drag) |
 | A, B, X, Y | `btn-a` `btn-b` `btn-x` `btn-y` | Space, E, F, R |

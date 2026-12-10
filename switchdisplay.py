@@ -502,7 +502,7 @@ VIEWER_HTML = b"""<!doctype html>
 
     // keyboard events: what the Joy-Cons (or a USB keyboard) deliver to the page
     var KEYS = {8: 'backspace', 9: 'tab', 13: 'enter', 16: 'shift', 27: 'escape',
-                32: 'space', 37: 'left', 38: 'up', 39: 'right', 40: 'down'};
+                32: 'space', 37: 'dpad-left', 38: 'dpad-up', 39: 'dpad-right', 40: 'dpad-down'};
     var keyName = function (ev) {
       var c = ev.keyCode || ev.which || 0;
       if (KEYS[c]) { return KEYS[c]; }
@@ -523,7 +523,8 @@ VIEWER_HTML = b"""<!doctype html>
 
     // Gamepad API, if this browser has it (standard mapping, Nintendo labels)
     var BTN = ['btn-b', 'btn-a', 'btn-y', 'btn-x', 'btn-l', 'btn-r', 'btn-zl', 'btn-zr',
-               'btn-minus', 'btn-plus', 'btn-lstick', 'btn-rstick', 'up', 'down', 'left', 'right'];
+               'btn-minus', 'btn-plus', 'btn-lstick', 'btn-rstick',
+               'dpad-up', 'dpad-down', 'dpad-left', 'dpad-right'];
     var padHeld = {};
     var STICK_DEAD = 0.15, STICK_SPEED = 900;  // full tilt: points per second on the Mac
     var sticks = {};  // per gamepad, so a second pad at rest can't cancel the first
@@ -913,11 +914,13 @@ MAC_KEYCODES = {
 # Keymap targets that are mouse buttons rather than keys (CGMouseButton numbers).
 MOUSE_BUTTONS = {"mouse-left": 0, "mouse-right": 1}
 
-# Viewer input names -> Mac keys. Directions come from the stick, D-pad, arrow
-# keys or the touch pad; btn-* are Joy-Con/touch buttons; plain letters and
-# digits come from a USB keyboard on the Switch. Override with --keymap.
+# Viewer input names -> Mac keys. up/left/down/right come from the left stick
+# or touch pad (WASD); dpad-* come from the D-pad or USB arrow keys (arrow
+# keys); btn-* are Joy-Con/touch buttons; plain letters and digits come from a
+# USB keyboard on the Switch. Override with --keymap.
 DEFAULT_KEYMAP = {
     "up": "w", "left": "a", "down": "s", "right": "d",
+    "dpad-up": "up", "dpad-left": "left", "dpad-down": "down", "dpad-right": "right",
     "btn-a": "space", "btn-b": "e", "btn-x": "f", "btn-y": "r",
     "btn-l": "q", "btn-r": "tab", "btn-zl": "shift", "btn-zr": "mouse-left",
     "btn-rstick": "mouse-left",

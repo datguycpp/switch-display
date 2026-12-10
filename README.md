@@ -285,7 +285,8 @@ Switch input into held Mac keys and pointer motion, for example WASD movement in
 games with the right stick as the mouse:
 
 ```bash
---keys                                     # left stick/D-pad -> W A S D, right stick -> pointer,
+--keys                                     # left stick -> W A S D, D-pad/arrows -> arrow keys,
+                                           # right stick -> pointer,
                                            # ZR or right-stick press -> left click (hold to drag),
                                            # A space, B e, X f, Y r, L q, R tab, ZL shift,
                                            # + escape, - m

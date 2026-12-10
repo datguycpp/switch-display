@@ -157,6 +157,8 @@ class Tests(unittest.TestCase):
     def test_keymap_parsing(self):
         km = switchdisplay.parse_keymap(["btn-a=e, up=up", "btn-minus=none"])
         self.assertEqual((km["btn-a"], km["up"], km["left"]), ("e", "up", "a"))
+        self.assertEqual((km["dpad-up"], km["dpad-left"], km["dpad-down"], km["dpad-right"]),
+                         ("up", "left", "down", "right"))
         self.assertNotIn("btn-minus", km)
         with self.assertRaises(SystemExit):
             switchdisplay.parse_keymap(["btn-a=command"])  # Cmd is deliberately not mappable
@@ -187,6 +189,10 @@ class Tests(unittest.TestCase):
                 inj.press(one, "left", True)
                 inj.release_all(one)             # socket closed
                 self.assertEqual(posted[-1], (switchdisplay.MAC_KEYCODES["a"], False))
+                inj.press(one, "dpad-up", True)
+                inj.press(one, "dpad-up", False)
+                up_arrow = switchdisplay.MAC_KEYCODES["up"]
+                self.assertEqual(posted[-2:], [(up_arrow, True), (up_arrow, False)])
             with unittest.mock.patch.object(switchdisplay, "accessibility_trusted", return_value=False):
                 self.assertIn("Accessibility", inj.press(one, "up", True))
         finally:
@@ -351,6 +357,8 @@ class Tests(unittest.TestCase):
         self.assertIn("var INPUT_ON = true;", on)
         self.assertIn("var INPUT_ON = false;", off)
         self.assertIn("padSeen && name === 'enter'", on)  # A must not also press Return
+        self.assertIn("37: 'dpad-left', 38: 'dpad-up', 39: 'dpad-right', 40: 'dpad-down'", on)
+        self.assertIn("'dpad-up', 'dpad-down', 'dpad-left', 'dpad-right'", on)
         self.assertIn("var TEXT_ON = false;", on)
         self.assertIn('var fill = "fit";', on)
         self.assertIn('var fill = "crop";', switchdisplay.render_viewer(True, "s", fill="crop").decode())
